@@ -9,7 +9,7 @@ Novidades desta versão:
 """
 
 from __future__ import annotations
-import re, asyncio, random, sqlite3, threading, tkinter as tk, json
+import re, asyncio, random, sqlite3, threading, tkinter as tk, json, time
 from tkinter import ttk, scrolledtext, messagebox
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +31,7 @@ URL_CONSULTA = (
     "?acao=tjsp@consulta_unificada_publica/consultar"
 )
 PROCESSO_REGEX = re.compile(r"\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}")
+DEBUG_ROOT = "debug_eproc_tjsp_v08"
 
 # ── Configurações ─────────────────────────────────────────────────────────────
 
@@ -276,6 +277,236 @@ TURNSTILE_OBSERVER = """
     });
     _tsObs.observe(document.body, { childList: true, subtree: true });
 """
+
+CLIENT_DEBUG_INSTRUMENTATION = """
+    (() => {
+      if (window.__debugInstrumentationInit__) return;
+      window.__debugInstrumentationInit__ = true;
+
+      window.__debugNetwork__ = [];
+      window.__debugConsole__ = [];
+
+      const nowIso = () => new Date().toISOString();
+      const pushConsole = (level, args) => {
+        let text = '';
+        try { text = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '); }
+        catch (e) { text = String(args); }
+        window.__debugConsole__.push({ ts: nowIso(), level, text, url: location.href });
+      };
+
+      ['log', 'warn', 'error'].forEach(level => {
+        const original = console[level];
+        console[level] = function(...args) {
+          pushConsole(level, args);
+          return original.apply(console, args);
+        };
+      });
+
+      window.addEventListener('error', (ev) => {
+        window.__debugConsole__.push({
+          ts: nowIso(), level: 'error', text: ev.message || 'window.error',
+          source: ev.filename || '', line: ev.lineno || 0, col: ev.colno || 0,
+          url: location.href
+        });
+      });
+
+      window.addEventListener('unhandledrejection', (ev) => {
+        let reason = '';
+        try { reason = typeof ev.reason === 'string' ? ev.reason : JSON.stringify(ev.reason); }
+        catch (e) { reason = String(ev.reason || 'unhandledrejection'); }
+        window.__debugConsole__.push({ ts: nowIso(), level: 'error', text: `unhandledrejection: ${reason}`, url: location.href });
+      });
+
+      const collectReq = (entry) => window.__debugNetwork__.push({ ...entry, ts: nowIso() });
+
+      const originalFetch = window.fetch;
+      window.fetch = async function(input, init = {}) {
+        const method = (init.method || 'GET').toUpperCase();
+        const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
+        const reqHeaders = init.headers || {};
+        const payload = typeof init.body === 'string' ? init.body.slice(0, 5000) : (init.body ? '[non-string-body]' : null);
+        try {
+          const response = await originalFetch(input, init);
+          let body = null;
+          try {
+            const clone = response.clone();
+            body = await clone.text();
+            if (body && body.length > 5000) body = body.slice(0, 5000) + '...[truncated]';
+          } catch (e) {}
+          collectReq({
+            source: 'fetch', method, url, status: response.status,
+            request_headers: reqHeaders, request_payload: payload,
+            response_headers: Object.fromEntries(response.headers.entries()),
+            response_body: body, resource_type: 'fetch'
+          });
+          return response;
+        } catch (err) {
+          collectReq({
+            source: 'fetch', method, url, status: null,
+            request_headers: reqHeaders, request_payload: payload,
+            response_headers: {}, response_body: null,
+            resource_type: 'fetch', error: String(err)
+          });
+          throw err;
+        }
+      };
+
+      const Open = XMLHttpRequest.prototype.open;
+      const SetHeader = XMLHttpRequest.prototype.setRequestHeader;
+      const Send = XMLHttpRequest.prototype.send;
+
+      XMLHttpRequest.prototype.open = function(method, url) {
+        this.__dbg = { method: String(method || 'GET').toUpperCase(), url: String(url || ''), headers: {} };
+        return Open.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+        if (this.__dbg) this.__dbg.headers[k] = v;
+        return SetHeader.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function(body) {
+        const payload = typeof body === 'string' ? body.slice(0, 5000) : (body ? '[non-string-body]' : null);
+        this.addEventListener('loadend', function() {
+          let responseBody = null;
+          try {
+            if (typeof this.responseText === 'string') {
+              responseBody = this.responseText;
+              if (responseBody.length > 5000) responseBody = responseBody.slice(0, 5000) + '...[truncated]';
+            }
+          } catch (e) {}
+          collectReq({
+            source: 'xhr', method: this.__dbg?.method || 'GET', url: this.__dbg?.url || '',
+            status: this.status || null, request_headers: this.__dbg?.headers || {},
+            request_payload: payload, response_headers: this.getAllResponseHeaders() || '',
+            response_body: responseBody, resource_type: 'xhr'
+          });
+        });
+        return Send.apply(this, arguments);
+      };
+
+      window.__drainDebugData__ = () => {
+        const network = [...window.__debugNetwork__];
+        const consoleLogs = [...window.__debugConsole__];
+        window.__debugNetwork__ = [];
+        window.__debugConsole__ = [];
+        return { network, consoleLogs };
+      };
+    })();
+"""
+
+def _slugify(valor: str) -> str:
+    return re.sub(r"[^\w\-.]", "_", str(valor))
+
+def get_debug_dirs(numero: str) -> dict[str, Path]:
+    proc = _slugify(numero)
+    base = Path(DEBUG_ROOT) / proc
+    dirs = {
+        "base": base,
+        "html": base / "html",
+        "screenshots": base / "screenshots",
+        "network_open": base / "network" / "abrir_pagina",
+        "network_consultar": base / "network" / "consultar",
+        "console": base / "console_logs",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    return dirs
+
+def salvar_json(caminho: Path, dados):
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+
+async def _page_info(page) -> dict:
+    try:
+        return await page.evaluate("""() => ({
+            url: window.location.href,
+            title: document.title,
+            readyState: document.readyState,
+            navigation: performance.getEntriesByType('navigation')[0]?.toJSON?.() || null,
+            ts: new Date().toISOString()
+        })""")
+    except Exception as e:
+        return {"erro": str(e)}
+
+async def salvar_html_momento(page, dirs: dict, nome: str):
+    try:
+        html = await page.evaluate("() => document.documentElement.outerHTML")
+        (dirs["html"] / f"{nome}.html").write_text(html or "", encoding="utf-8")
+        estado.log(f"[DEBUG][HTML] salvo: {nome}.html")
+    except Exception as e:
+        estado.log(f"[DEBUG][HTML-erro] {nome}: {e}")
+
+async def salvar_screenshot_momento(page, dirs: dict, nome: str):
+    try:
+        await page.save_screenshot(str(dirs["screenshots"] / f"{nome}.png"))
+        estado.log(f"[DEBUG][SHOT] salvo: {nome}.png")
+    except Exception as e:
+        estado.log(f"[DEBUG][SHOT-erro] {nome}: {e}")
+
+async def detectar_elementos_dinamicos(page, dirs: dict, nome: str):
+    try:
+        achados = await page.evaluate("""() => {
+            const checks = {
+              modal: ['.modal', '[role="dialog"]', '.swal2-container'],
+              toast: ['.toast', '.Toastify__toast', '[class*="toast"]'],
+              alert: ['.alert', '[role="alert"]', '[class*="alert"]'],
+              overlay: ['.overlay', '.loading-overlay', '[class*="overlay"]', '.blockUI'],
+              banner: ['.banner', '[class*="banner"]', '#cookie-banner'],
+              popup: ['[class*="popup"]', '[id*="popup"]'],
+              iframe: ['iframe']
+            };
+            const out = { found: [], url: location.href, text: [] };
+            for (const [tipo, sels] of Object.entries(checks)) {
+              for (const sel of sels) {
+                const els = Array.from(document.querySelectorAll(sel));
+                for (const el of els) {
+                  const st = getComputedStyle(el);
+                  const visible = st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0 && el.getBoundingClientRect().width > 0;
+                  if (!visible) continue;
+                  const txt = (el.innerText || '').trim().slice(0, 500);
+                  out.found.push({ tipo, selector: sel, tag: el.tagName, zIndex: st.zIndex || '', pointerEvents: st.pointerEvents || '' });
+                  if (txt) out.text.push({ tipo, selector: sel, texto: txt });
+                }
+              }
+            }
+            out.blockingElements = Array.from(document.querySelectorAll('body *')).filter(el => {
+              const st = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return (st.position === 'fixed' || st.position === 'absolute') && st.pointerEvents !== 'none' && (r.width * r.height) > (window.innerWidth * window.innerHeight * 0.3);
+            }).slice(0, 10).map(el => ({ tag: el.tagName, id: el.id || '', className: el.className || '' }));
+            return out;
+        }""")
+        salvar_json(dirs["console"] / f"dynamic_{nome}.json", achados)
+        if achados.get("found") or achados.get("blockingElements"):
+            estado.log(f"[DEBUG][DINAMICO] {nome}: encontrados={len(achados.get('found', []))}, bloqueios={len(achados.get('blockingElements', []))}")
+            await salvar_screenshot_momento(page, dirs, f"suspeito_{nome}")
+        else:
+            estado.log(f"[DEBUG][DINAMICO] {nome}: sem elementos suspeitos visíveis")
+    except Exception as e:
+        estado.log(f"[DEBUG][DINAMICO-erro] {nome}: {e}")
+
+async def init_debug_js(page):
+    try:
+        await page.evaluate(CLIENT_DEBUG_INSTRUMENTATION)
+    except Exception as e:
+        estado.log(f"[DEBUG][INIT-erro] {e}")
+
+async def drenar_dados_debug(page) -> dict:
+    try:
+        data = await page.evaluate("() => window.__drainDebugData__ ? window.__drainDebugData__() : ({network: [], consoleLogs: []})")
+        if not isinstance(data, dict):
+            return {"network": [], "consoleLogs": []}
+        return {"network": data.get("network", []), "consoleLogs": data.get("consoleLogs", [])}
+    except Exception as e:
+        estado.log(f"[DEBUG][DRAIN-erro] {e}")
+        return {"network": [], "consoleLogs": []}
+
+def salvar_network_por_request(reqs: list, pasta: Path, prefixo: str):
+    salvar_json(pasta / f"{prefixo}_resumo.json", reqs)
+    for idx, req in enumerate(reqs, start=1):
+        salvar_json(pasta / f"{prefixo}_{idx:03d}.json", req)
+
+def salvar_console_logs(logs: list, pasta_console: Path, nome: str):
+    salvar_json(pasta_console / f"{nome}.json", logs)
 
 # ── Funções de automação ──────────────────────────────────────────────────────
 
@@ -544,7 +775,14 @@ async def consultar_processo(page, numero: str, pausas: dict, timeout_s: int,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
+    debug_dirs = get_debug_dirs(numero)
+    etapa_inicio = time.perf_counter()
+
     try:
+        await init_debug_js(page)
+        await salvar_html_momento(page, debug_dirs, "open_browser")
+        await salvar_screenshot_momento(page, debug_dirs, "open_browser")
+
         await estado.aguarda_se_pausado()
         if estado.parar:
             resultado["status"] = "interrompido"
@@ -560,6 +798,22 @@ async def consultar_processo(page, numero: str, pausas: dict, timeout_s: int,
             campo = await page.select("#txtNumProcesso")
             if not campo:
                 raise RuntimeError("Formulário de consulta (#txtNumProcesso) não está disponível.")
+
+        info_loaded = await _page_info(page)
+        estado.log(f"[DEBUG] page_loaded | url={info_loaded.get('url','')} | titulo={info_loaded.get('title','')}")
+        sel_info = await page.evaluate("""() => ({
+            txtNumProcesso: !!document.querySelector('#txtNumProcesso'),
+            sbmNovo: !!document.querySelector('#sbmNovo'),
+            selInstancia: !!document.querySelector('#selInstancia')
+        })""")
+        estado.log(f"[DEBUG] seletores carregados: {sel_info}")
+        await salvar_html_momento(page, debug_dirs, "page_loaded")
+        await salvar_screenshot_momento(page, debug_dirs, "page_loaded")
+        await detectar_elementos_dinamicos(page, debug_dirs, "page_loaded")
+
+        dados_abrir = await drenar_dados_debug(page)
+        salvar_network_por_request(dados_abrir.get("network", []), debug_dirs["network_open"], "abrir_pagina")
+        salvar_console_logs(dados_abrir.get("consoleLogs", []), debug_dirs["console"], "abrir_pagina")
 
         # Injeta interceptores a cada consulta
         try:
@@ -584,11 +838,22 @@ async def consultar_processo(page, numero: str, pausas: dict, timeout_s: int,
         await digitar_humano(campo, numero, pausas)
         await asyncio.sleep(delay(*pausas["apos_digitar"]))
 
+        before_info = await _page_info(page)
+        estado.log(f"[DEBUG] before_search | url={before_info.get('url','')} | titulo={before_info.get('title','')}")
+        await salvar_html_momento(page, debug_dirs, "before_search")
+        await salvar_screenshot_momento(page, debug_dirs, "before_search")
+        await detectar_elementos_dinamicos(page, debug_dirs, "before_search")
+
         # ── 5. Clica em Consultar ─────────────────────────────────────────────
         botao = await page.select("#sbmNovo")
         if not botao:
             raise RuntimeError("Botão #sbmNovo não encontrado.")
         await botao.mouse_click()
+
+        await salvar_html_momento(page, debug_dirs, "after_search")
+        await salvar_screenshot_momento(page, debug_dirs, "after_search")
+        await detectar_elementos_dinamicos(page, debug_dirs, "after_search")
+
         await asyncio.sleep(delay(*pausas["apos_clicar_consultar"]))
 
         # ── Fallback: se ainda estiver no formulário, popup pode estar bloqueando
@@ -601,6 +866,10 @@ async def consultar_processo(page, numero: str, pausas: dict, timeout_s: int,
 
         # ── Screenshot da resposta após consultar ─────────────────────────────
         await tirar_print(page, numero, pasta_capturas)
+
+        dados_consultar = await drenar_dados_debug(page)
+        salvar_network_por_request(dados_consultar.get("network", []), debug_dirs["network_consultar"], "consultar")
+        salvar_console_logs(dados_consultar.get("consoleLogs", []), debug_dirs["console"], "consultar")
 
         # ── 6. Verifica popup de não localizado ──────────────────────────────
         msg = await checar_mensagem_pagina(page, numero)
@@ -652,12 +921,30 @@ async def consultar_processo(page, numero: str, pausas: dict, timeout_s: int,
             f"{len(detalhes['movimentos'])} movimentos"
         )
 
+        await salvar_html_momento(page, debug_dirs, "final")
+        await salvar_screenshot_momento(page, debug_dirs, "final")
+
     except Exception as e:
         resultado["status"]   = "erro"
         resultado["mensagem"] = str(e)
         estado.log(f"ERRO {numero}: {e}")
 
+        await salvar_html_momento(page, debug_dirs, "final")
+        await salvar_screenshot_momento(page, debug_dirs, "final")
+
     finally:
+        await salvar_html_momento(page, debug_dirs, "final")
+        await salvar_screenshot_momento(page, debug_dirs, "final")
+        await detectar_elementos_dinamicos(page, debug_dirs, "final")
+        dados_finais = await drenar_dados_debug(page)
+        salvar_console_logs(dados_finais.get("consoleLogs", []), debug_dirs["console"], "final")
+
+        fim_info = await _page_info(page)
+        tempo_total = time.perf_counter() - etapa_inicio
+        estado.log(
+            f"[DEBUG] fim_consulta {numero} | tempo={tempo_total:.2f}s | "
+            f"url={fim_info.get('url','')} | titulo={fim_info.get('title','')}"
+        )
         # ── Sempre volta ao formulário para o próximo processo ────────────────
         await voltar_para_formulario(page, pausas)
 
